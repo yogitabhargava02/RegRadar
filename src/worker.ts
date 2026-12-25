@@ -1,8 +1,9 @@
-import { ReceiveMessageCommand, type Message } from '@aws-sdk/client-sqs';
+import { DeleteMessageCommand, ReceiveMessageCommand, type Message } from '@aws-sdk/client-sqs';
 import { z } from 'zod';
 import { sqs } from './aws.js';
 import { config } from './config.js';
 import { pool } from './db.js';
+import { extract, PROMPT_VERSION } from './extraction.js';
 import { downloadPdf, extractText } from './pdf.js';
 
 // The only shape the upload API puts on the queue. Anything else is a poison message.
@@ -36,12 +37,41 @@ async function handle(message: Message): Promise<void> {
     throw new Error(`Only ${text.length} characters of text: scanned PDF without a text layer?`);
   }
 
-  console.log(`[worker] ${circularId}: extracted ${text.length} characters`);
-  console.log(text.slice(0, 300));
+  console.log(`[worker] ${circularId}: extracted ${text.length} characters, asking ${config.GEMINI_MODEL}`);
+  const result = await extract(text);
 
-  // Next module: send the text to Gemini, validate the answer with Zod, save it,
-  // then delete the message. Until then the message is not deleted, so SQS hands it
-  // back after the visibility timeout (120s) and moves it to the DLQ after 3 tries.
+  await pool.query(
+    `UPDATE circulars
+        SET title = $2, circular_no = $3, issued_date = $4, summary = $5,
+            applies_to = $6, obligations = $7, model = $8, prompt_version = $9,
+            status = 'done', last_error = NULL, updated_at = now()
+      WHERE id = $1`,
+    [
+      circularId,
+      result.title,
+      result.circular_no,
+      result.issued_date,
+      result.summary,
+      result.applies_to,
+      JSON.stringify(result.obligations),
+      config.GEMINI_MODEL,
+      PROMPT_VERSION,
+    ],
+  );
+
+  console.log(
+    `[worker] ${circularId}: done. applies_to=${result.applies_to.join(',')}, ` +
+      `${result.obligations.length} obligations`,
+  );
+}
+
+// Called only after handle() succeeds. Deleting after the save (not before) means a
+// crash in between causes a re-delivery, which the "skip rows already done" check absorbs.
+async function deleteMessage(message: Message): Promise<void> {
+  await sqs.send(new DeleteMessageCommand({
+    QueueUrl: config.SQS_QUEUE_URL,
+    ReceiptHandle: message.ReceiptHandle,
+  }));
 }
 
 async function main(): Promise<void> {
@@ -67,6 +97,7 @@ async function main(): Promise<void> {
     for (const message of messages) {
       try {
         await handle(message);
+        await deleteMessage(message);
       } catch (err) {
         // Leave the message in the queue: SQS retries it after the visibility timeout.
         console.error(`[worker] message ${message.MessageId} failed:`, err);
