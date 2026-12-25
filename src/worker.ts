@@ -12,6 +12,10 @@ const JobMessage = z.object({ circularId: z.string().uuid() });
 // Below this, the PDF is almost certainly scanned images with no text layer.
 const MIN_TEXT_LENGTH = 100;
 
+// Must match maxReceiveCount in the queue's redrive policy: on this receive, a failure
+// means SQS will move the message to the DLQ, so the row is marked failed for good.
+const MAX_RECEIVES = 3;
+
 let running = true;
 
 async function handle(message: Message): Promise<void> {
@@ -74,6 +78,37 @@ async function deleteMessage(message: Message): Promise<void> {
   }));
 }
 
+// Record why a job failed, so the database shows it without digging through logs.
+// Before the last try the row goes back to 'queued' (SQS will retry it);
+// on the last try it becomes 'failed' (SQS moves the message to the DLQ).
+async function recordFailure(message: Message, err: unknown): Promise<void> {
+  const parsed = JobMessage.safeParse(safeJson(message.Body));
+  if (!parsed.success) return; // poison message with no usable id: nothing to update
+
+  const receiveCount = Number(message.Attributes?.ApproximateReceiveCount ?? 1);
+  const finalTry = receiveCount >= MAX_RECEIVES;
+  const errorText = (err instanceof Error ? err.message : String(err)).slice(0, 1000);
+
+  await pool.query(
+    `UPDATE circulars
+        SET status = $2, last_error = $3, updated_at = now()
+      WHERE id = $1 AND status <> 'done'`,
+    [parsed.data.circularId, finalTry ? 'failed' : 'queued', errorText],
+  );
+  console.error(
+    `[worker] ${parsed.data.circularId}: try ${receiveCount}/${MAX_RECEIVES} failed` +
+      (finalTry ? ', marked failed (message goes to the DLQ)' : ', SQS will retry'),
+  );
+}
+
+function safeJson(text: string | undefined): unknown {
+  try {
+    return JSON.parse(text ?? '');
+  } catch {
+    return undefined;
+  }
+}
+
 async function main(): Promise<void> {
   console.log(`[worker] started, polling ${config.SQS_QUEUE_URL}`);
 
@@ -85,6 +120,7 @@ async function main(): Promise<void> {
         QueueUrl: config.SQS_QUEUE_URL,
         MaxNumberOfMessages: 1,
         WaitTimeSeconds: 20,
+        MessageSystemAttributeNames: ['ApproximateReceiveCount'], // which try this is
       }));
       messages = res.Messages ?? [];
     } catch (err) {
@@ -101,6 +137,9 @@ async function main(): Promise<void> {
       } catch (err) {
         // Leave the message in the queue: SQS retries it after the visibility timeout.
         console.error(`[worker] message ${message.MessageId} failed:`, err);
+        await recordFailure(message, err).catch((dbErr) =>
+          console.error('[worker] could not record the failure:', dbErr),
+        );
       }
     }
   }
