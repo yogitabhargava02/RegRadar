@@ -7,7 +7,7 @@ import { z } from 'zod';
 import { s3, sqs } from '../aws.js';
 import { pool } from '../db.js';
 import { config } from '../config.js';
-import { APPLIES_TO } from '../extraction.js';
+import { buildListQuery, ListQuery } from '../search.js';
 
 export const circularsRouter = Router();
 
@@ -62,50 +62,15 @@ circularsRouter.post('/', upload.single('file'), async (req, res) => {
   return res.status(202).json({ id, status: 'queued' });
 });
 
-// Query parameters for the list endpoint. Validated up front, so bad input gets a 400
-// with a reason instead of reaching the database.
-const ListQuery = z.object({
-  applies_to: z.enum(APPLIES_TO).optional(),
-  status: z.enum(['queued', 'processing', 'done', 'failed']).optional(),
-  from: z.iso.date().optional(), // issued on or after, YYYY-MM-DD
-  to: z.iso.date().optional(),   // issued on or before, YYYY-MM-DD
-  q: z.string().trim().min(2).max(100).optional(), // text search in title and summary
-  limit: z.coerce.number().int().min(1).max(100).default(20),
-  offset: z.coerce.number().int().min(0).default(0),
-});
-
 // GET /circulars?applies_to=stock_brokers&from=2026-01-01&q=advertisement
 circularsRouter.get('/', async (req, res) => {
   const parsed = ListQuery.safeParse(req.query);
   if (!parsed.success) {
     return res.status(400).json({ error: 'Invalid query', details: z.flattenError(parsed.error).fieldErrors });
   }
-  const { applies_to, status, from, to, q, limit, offset } = parsed.data;
-
-  // Build the WHERE clause from only the filters that were given. Values always go in
-  // as $n parameters, never pasted into the SQL string, so there is no SQL injection.
-  const where: string[] = [];
-  const params: unknown[] = [];
-  const add = (condition: string, value: unknown) => {
-    params.push(value);
-    where.push(condition.replaceAll('?', `$${params.length}`)); // every ? = this one value
-  };
-  if (applies_to) add('applies_to @> ARRAY[?]::text[]', applies_to); // uses the GIN index
-  if (status) add('status = ?', status);
-  if (from) add('issued_date >= ?', from);
-  if (to) add('issued_date <= ?', to);
-  if (q) add("(title ILIKE '%' || ? || '%' OR summary ILIKE '%' || ? || '%')", q);
-
-  params.push(limit, offset);
-  const { rows } = await pool.query(
-    `SELECT id, title, circular_no, issued_date, status, applies_to, summary, created_at
-       FROM circulars
-      ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
-      ORDER BY issued_date DESC NULLS LAST, created_at DESC
-      LIMIT $${params.length - 1} OFFSET $${params.length}`,
-    params,
-  );
-  return res.json({ items: rows, limit, offset });
+  const { sql, params } = buildListQuery(parsed.data);
+  const { rows } = await pool.query(sql, params);
+  return res.json({ items: rows, limit: parsed.data.limit, offset: parsed.data.offset });
 });
 
 circularsRouter.get('/:id', async (req, res) => {
