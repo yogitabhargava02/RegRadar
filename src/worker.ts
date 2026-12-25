@@ -1,20 +1,13 @@
 import { DeleteMessageCommand, ReceiveMessageCommand, type Message } from '@aws-sdk/client-sqs';
-import { z } from 'zod';
 import { sqs } from './aws.js';
 import { config } from './config.js';
 import { pool } from './db.js';
 import { extract, PROMPT_VERSION } from './extraction.js';
 import { downloadPdf, extractText } from './pdf.js';
-
-// The only shape the upload API puts on the queue. Anything else is a poison message.
-const JobMessage = z.object({ circularId: z.string().uuid() });
+import { errorMessage, JobMessage, MAX_RECEIVES, parseJob, receiveCountOf, statusAfterFailure } from './jobs.js';
 
 // Below this, the PDF is almost certainly scanned images with no text layer.
 const MIN_TEXT_LENGTH = 100;
-
-// Must match maxReceiveCount in the queue's redrive policy: on this receive, a failure
-// means SQS will move the message to the DLQ, so the row is marked failed for good.
-const MAX_RECEIVES = 3;
 
 let running = true;
 
@@ -82,31 +75,22 @@ async function deleteMessage(message: Message): Promise<void> {
 // Before the last try the row goes back to 'queued' (SQS will retry it);
 // on the last try it becomes 'failed' (SQS moves the message to the DLQ).
 async function recordFailure(message: Message, err: unknown): Promise<void> {
-  const parsed = JobMessage.safeParse(safeJson(message.Body));
-  if (!parsed.success) return; // poison message with no usable id: nothing to update
+  const job = parseJob(message.Body);
+  if (!job) return; // poison message with no usable id: nothing to update
 
-  const receiveCount = Number(message.Attributes?.ApproximateReceiveCount ?? 1);
-  const finalTry = receiveCount >= MAX_RECEIVES;
-  const errorText = (err instanceof Error ? err.message : String(err)).slice(0, 1000);
+  const receiveCount = receiveCountOf(message.Attributes);
+  const status = statusAfterFailure(receiveCount);
 
   await pool.query(
     `UPDATE circulars
         SET status = $2, last_error = $3, updated_at = now()
       WHERE id = $1 AND status <> 'done'`,
-    [parsed.data.circularId, finalTry ? 'failed' : 'queued', errorText],
+    [job.circularId, status, errorMessage(err)],
   );
   console.error(
-    `[worker] ${parsed.data.circularId}: try ${receiveCount}/${MAX_RECEIVES} failed` +
-      (finalTry ? ', marked failed (message goes to the DLQ)' : ', SQS will retry'),
+    `[worker] ${job.circularId}: try ${receiveCount}/${MAX_RECEIVES} failed` +
+      (status === 'failed' ? ', marked failed (message goes to the DLQ)' : ', SQS will retry'),
   );
-}
-
-function safeJson(text: string | undefined): unknown {
-  try {
-    return JSON.parse(text ?? '');
-  } catch {
-    return undefined;
-  }
 }
 
 async function main(): Promise<void> {
